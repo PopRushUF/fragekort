@@ -285,6 +285,19 @@ h1{ margin-top:0; }
 .qcard + .byline{ margin-top:26px; }
 .stage{ margin-top:26px; }
 .joinqr .qrbox{ margin:6px; box-shadow:0 0 0 2px #FFF3E0, 0 0 0 5px var(--glow1), 0 0 14px 2px rgba(77,124,255,.5); }
+
+/* Poängställning */
+.scores{ margin:18px 0 16px; padding:14px 16px; border-radius:16px; background:rgba(10,13,22,.92); box-shadow:inset 0 0 0 1px #1C2334; }
+#lobbyScores .scores{ margin:0; padding:0; background:none; box-shadow:none; }
+.scores h4{ margin:0 0 8px; font-size:.95rem; font-weight:600; color:var(--muted); }
+.scores ol{ list-style:none; margin:0; padding:0; display:grid; gap:4px; }
+.scores li{ display:flex; align-items:center; gap:10px; padding:8px 10px; border-radius:10px; }
+.scores li.me{ background:rgba(255,255,255,.05); box-shadow:inset 0 0 0 1px rgba(255,255,255,.18); }
+.scores .rk{ width:1.6em; text-align:center; color:var(--muted); font-variant-numeric:tabular-nums; }
+.scores .nm{ flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.scores b{ font-variant-numeric:tabular-nums; white-space:nowrap; }
+.scores li.lead .rk, .scores li.lead b{ color:#FFD84D; text-shadow:0 0 10px rgba(255,216,77,.7); }
+.scores .plus{ color:var(--ok); font-weight:800; text-shadow:0 0 10px var(--ok); animation:pop .5s cubic-bezier(.2,1.4,.4,1); }
 </style>
 </head>
 <body>
@@ -316,6 +329,8 @@ h1{ margin-top:0; }
   <div class="lobbycode" id="lobbyHead"></div>
   <section class="panel" id="joinPanel"></section>
   <section class="panel"><h3>Spelare <span id="pCount"></span></h3><div class="players" id="players"></div><p class="hostnote" id="playersNote"></p></section>
+  <section class="panel" id="scorePanel" style="display:none"><h3>Poängställning</h3><div id="lobbyScores"></div>
+    <button class="linkbtn" id="resetScores" type="button" style="margin:10px 0 0">Nollställ poängen</button></section>
   <section class="panel">
     <h3>Tid att tänka</h3>
     <div class="range">
@@ -343,6 +358,7 @@ h1{ margin-top:0; }
     </button>
   </div>
   <p class="note" id="hostDraws" style="display:none">Värden drar korten. Frågan dyker upp här av sig själv.</p>
+  <div id="playScores" style="margin-top:22px"></div>
 </main>
 
 <!-- QUESTION -->
@@ -410,7 +426,7 @@ h1{ margin-top:0; }
 <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
 <script type="module">
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
-import { getFirestore, doc, getDoc, getDocFromServer, setDoc, updateDoc, onSnapshot, runTransaction, increment, serverTimestamp, FieldPath }
+import { initializeFirestore, doc, getDoc, getDocFromServer, setDoc, updateDoc, onSnapshot, runTransaction, increment, serverTimestamp, FieldPath }
   from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 import { FIREBASE_CONFIG, APP_URL } from "./config.js";
 import { CATS, Q } from "./fragor.js";
@@ -418,8 +434,9 @@ window.__started = true;
 
 /* ================= Inställningar ================= */
 const TIME_MIN = 5, TIME_MAX = 60, TIME_DEFAULT = 20;  // tid att tänka (sekunder)
-const APP_VERSION = 7;                                 // höjs vid varje ny version, så gamla telefoner syns i lobbyn
-const ANSWER_SECONDS = 5;                              // tid att svara efter att man tryckt först
+const APP_VERSION = 9;                                 // höjs vid varje ny version, så gamla telefoner syns i lobbyn
+const ANSWER_SECONDS = 5;
+const POINTS_RIGHT = 1;                                // poäng för rätt svar                              // tid att svara efter att man tryckt först
 const CAT_KEYS = Object.keys(CATS);
 // Neonfärger som matchar de tryckta korten (används i stället för färgerna i fragor.js).
 const NEON = { ALL:"#4D7CFF", GEO:"#5CF04A", HIS:"#FF3B3B", FILM:"#FFB23E", MUS:"#C34DFF", SPO:"#FF7A1F" };
@@ -440,7 +457,9 @@ function fakeQR(seed){
 const fanCard = (k, rot) => `<div class="fan" style="--cc:${colOf(k)};transform:translateX(-50%) rotate(${rot}deg)"><div class="fqr">${fakeQR(CAT_KEYS.indexOf(k) + 3)}</div><span>${CATS[k].name}</span></div>`;
 
 let fs = null;
-try { if (FIREBASE_CONFIG && FIREBASE_CONFIG.projectId) fs = getFirestore(initializeApp(FIREBASE_CONFIG)); }
+// experimentalAutoDetectLongPolling: om telefonens nät håller kvar uppdateringar (vissa wifi- och
+// mobilnät gör det) byter Firestore automatiskt till ett sätt som fungerar där.
+try { if (FIREBASE_CONFIG && FIREBASE_CONFIG.projectId) fs = initializeFirestore(initializeApp(FIREBASE_CONFIG), { experimentalAutoDetectLongPolling:true }); }
 catch(e){ console.error("Firebase kunde inte startas:", e); }
 
 /* ================= Hjälpare ================= */
@@ -530,7 +549,7 @@ function needAct(){
 /* ================= Lobby-lagring ================= */
 function freshLobby(code){
   return { code, activation:S.act, hostId:S.me.id, createdAt:Date.now(), settings:{ cats:[...CAT_KEYS], seconds:TIME_DEFAULT },
-           started:false, card:null, skips:{}, used:[], players:{} };
+           started:false, card:null, skips:{}, used:[], players:{}, scores:{} };
 }
 function writeError(e){
   if (e && e.code === "permission-denied") toast("Spelets aktiveringskod är avstängd, så lobbyn kan inte ändras.");
@@ -538,7 +557,8 @@ function writeError(e){
 }
 function makeRemoteLobby(code){
   const ref = doc(fs, "lobbies", code);
-  let queue = Promise.resolve(), unsub = null;
+  let queue = Promise.resolve(), unsub = null, pollT = 0, lastRev = 0, pending = false;
+  const revOf = d => d && d.rev && typeof d.rev.toMillis === "function" ? d.rev.toMillis() : 0;
   return {
     code, remote:true,
     listen(onData){
@@ -547,7 +567,13 @@ function makeRemoteLobby(code){
       let fails = 0;
       const sub = () => {
         if (unsub) unsub();
-        unsub = onSnapshot(ref, s => { fails = 0; onData(s.exists() ? s.data() : null); }, () => {
+        unsub = onSnapshot(ref, s => {
+          fails = 0;
+          const d = s.exists() ? s.data({ serverTimestamps:"estimate" }) : null;
+          if (d && !s.metadata.hasPendingWrites) lastRev = revOf(d);
+          pending = s.metadata.hasPendingWrites;
+          onData(d);
+        }, () => {
           fails++;
           if (fails <= 5){ toast("Tappade kontakten med lobbyn. Försöker igen…"); setTimeout(() => { if (S.store && S.store.code === code) sub(); }, 1500 * fails); }
           else { toast("Anslutningen till lobbyn bröts. Gå med igen med koden."); goStart(); }
@@ -555,11 +581,24 @@ function makeRemoteLobby(code){
       };
       this.resubscribe = sub;
       sub();
+      // Reserv för telefoner där uppdateringarna kommer sent: hämta lobbyn direkt från servern
+      // med jämna mellanrum, men bara på en telefon som märkt att den ligger efter.
+      clearInterval(pollT);
+      pollT = setInterval(async () => {
+        if (!S.slow || document.hidden || pending || !S.store || S.store.code !== code) return;
+        try {
+          const snap = await getDocFromServer(ref);
+          if (!snap.exists() || pending) return;
+          const d = snap.data({ serverTimestamps:"estimate" });
+          if (revOf(d) > lastRev){ lastRev = revOf(d); onData(d); }
+        } catch(e){}
+      }, 2000);
     },
     resubscribe(){},
     update(patch){
       const args = toFieldArgs(patch);
       if (!args.length) return queue;
+      args.push(new FieldPath("rev"), serverTimestamp()); // när lobbyn senast ändrades
       queue = queue.then(() => updateDoc(ref, ...args)).catch(writeError);
       return queue;
     },
@@ -574,6 +613,7 @@ function makeRemoteLobby(code){
     },
     async leave(){
       if (unsub) unsub();
+      clearInterval(pollT);
       try { await queue; await updateDoc(ref, new FieldPath("players", S.me.id), null); } catch(e){}
     }
   };
@@ -764,12 +804,28 @@ function isHost(){
 }
 function activePlayers(L){ return Object.entries(L.players || {}).filter(([,p]) => p); }
 
+// Kommer ett nytt kort fram mer än 1,5 sekunder efter att värden drog det, ligger telefonen efter.
+// Då slås reserven på (se listen) och lobbyn får veta, så att det syns vem som har dåligt nät.
+const lagSeen = new Set();
+function checkLag(L){
+  const c = L && L.card;
+  if (!c || !S.store || !S.store.remote || !S.clockSynced || !S.liveReady || lagSeen.has(c.id)) return;
+  lagSeen.add(c.id);
+  if (c.by === (S.me.name || "Någon") && L.hostId === S.me.id) return;
+  const lag = now() - c.startedAt;
+  if (lag > 1500 && lag < 60000 && !S.slow){
+    S.slow = true;
+    S.store.update({ players:{ [S.me.id]:{ slow:true } } });
+  }
+}
+
 function onLobby(L){
   if (!L){ toast("Lobbyn finns inte längre."); ls.del("fk-lobby"); goStart(); return; }
   if (L.card && !L.card.cat) L = { ...L, card:null };
   S.L = L;
   // Efter första uppdateringen räknas allt nytt som "live" (se anchor).
   if (!S.liveReady) setTimeout(() => { S.liveReady = true; }, 0);
+  checkLag(L);
   if (pendingCard){ const c = pendingCard; pendingCard = null; setCard(c); return; }
   if (L.card){
     if (S.cardShown !== L.card.id || S.view !== "question") renderQuestion(); else renderStage();
@@ -810,9 +866,11 @@ function renderLobby(){
   $("#players").innerHTML = ps.map(([id,p]) => { const pr = problem(p);
     return `<span class="player ${id === S.me.id ? "me" : ""} ${pr === "old" ? "warn" : ""}">${pr === "old" ? "⚠ " : ""}${esc(p.name)}${id === L.hostId && remote ? " (värd)" : ""}${id === S.me.id ? " (du)" : ""}</span>`; }).join("");
   const olds = ps.filter(([,p]) => problem(p) === "old").map(([,p]) => esc(p.name));
+  const slows = ps.filter(([,p]) => p.slow).map(([,p]) => esc(p.name));
   const clocks = ps.filter(([,p]) => problem(p) === "clock").map(([,p]) => `${esc(p.name)} (${esc(p.syncErr || "okänt")})`);
   $("#playersNote").innerHTML = [
     olds.length ? `⚠ ${olds.join(", ")} kör en gammal version av spelet. Stäng fliken på den telefonen och öppna spelet i ett privat fönster.` : "",
+    slows.length ? `<span style="opacity:.85">Långsam anslutning: ${slows.join(", ")}. Frågorna kan komma någon sekund senare där. Byt gärna till mobildata eller ett annat wifi.</span>` : "",
     clocks.length ? `<span style="opacity:.75">Klockan kunde inte mätas för ${clocks.join(", ")}. Spelet räknar tiden på ett annat sätt där, så det fungerar ändå.</span>` : ""
   ].filter(Boolean).join("<br>");
   const host = isHost();
@@ -820,6 +878,10 @@ function renderLobby(){
   $("#timeRange").disabled = !host;
   $("#timeNote").textContent = host ? "Välj mellan 5 och 60 sekunder." : "Bara värden kan ändra tiden.";
   buildSettingsOnce();
+  const anyPts = Object.values(L.scores || {}).some(v => v > 0);
+  $("#scorePanel").style.display = anyPts ? "" : "none";
+  $("#lobbyScores").innerHTML = anyPts ? scoreboard(L, null).replace('<h4>Ställning</h4>', '') : "";
+  $("#resetScores").style.display = host ? "" : "none";
   $("#startGameBtn").style.display = host ? "" : "none";
   $("#waitNote").style.display = host ? "none" : "";
 }
@@ -835,6 +897,21 @@ function buildSettingsOnce(){
   });
 }
 
+// Poängställning: alla som är med i lobbyn, flest poäng först.
+function standings(L){
+  const sc = L.scores || {};
+  return activePlayers(L).map(([id, p]) => ({ id, name:p.name || "Spelare", pts:sc[id] || 0, joined:p.joinedAt || 0 }))
+    .sort((a, b) => b.pts - a.pts || a.joined - b.joined);
+}
+function scoreboard(L, plusId){
+  const rows = standings(L); if (!rows.length) return "";
+  let rank = 0, last = null;
+  return `<div class="scores"><h4>Ställning</h4><ol>${rows.map((r, i) => {
+    if (r.pts !== last){ rank = i + 1; last = r.pts; }
+    return `<li class="${r.id === S.me.id ? "me" : ""} ${rank === 1 && r.pts > 0 ? "lead" : ""}"><span class="rk">${rank}</span><span class="nm">${esc(r.name)}${r.id === S.me.id ? " (du)" : ""}</span>${r.id === plusId ? `<span class="plus">+${POINTS_RIGHT}</span>` : ""}<b>${r.pts} p</b></li>`;
+  }).join("")}</ol></div>`;
+}
+
 function renderPlay(){
   const L = S.L, cats = CAT_KEYS;
   $("#playLobby").textContent = S.store.remote ? `Lobby ${L.code}` : "Frågekort";
@@ -846,6 +923,7 @@ function renderPlay(){
   $("#hostDraws").style.display = host ? "none" : "";
   const n = activePlayers(L).length;
   $("#playInfo").textContent = `${clampT(L.settings.seconds)} sekunder att tänka. ${n} spelare.`;
+  $("#playScores").innerHTML = scoreboard(L, null);
 }
 
 /* ---- Kort ---- */
@@ -1042,7 +1120,7 @@ function renderStage(){
     const r = card.result;
     const line = r && r.correct ? `<p><b>${r.id === S.me.id ? "Du" : esc(r.name)}</b> svarade rätt!</p>` : `<p>Ingen fick rätt på den här.</p>`;
     if (prev && prev !== "revealed" && r && r.correct) vib(r.id === S.me.id ? [60, 40, 160] : 60);
-    stage.innerHTML = `<div class="answer"><small>Rätt svar</small><div>${esc(answer)}</div>${line}</div>${nextButtons()}`;
+    stage.innerHTML = `<div class="answer"><small>Rätt svar</small><div>${esc(answer)}</div>${line}</div>${scoreboard(L, r && r.correct ? r.id : null)}${nextButtons()}`;
     bindNext();
   }
 }
@@ -1050,7 +1128,10 @@ function renderStage(){
 function judge(correct){
   const c = S.L.card, me = { id:S.me.id, name:S.me.name || "Någon" };
   S.peek = null;
-  if (correct) S.store.update({ card:{ revealed:true, result:{ ...me, correct:true } } });
+  if (correct){
+    const pts = ((S.L.scores || {})[S.me.id] || 0) + POINTS_RIGHT;
+    S.store.update({ card:{ revealed:true, result:{ ...me, correct:true } }, scores:{ [S.me.id]: pts } });
+  }
   else S.store.update({ card:{ buzz:null, round:(c.round || 0) + 1, wrong:{ [S.me.id]: true }, lastWrong:me } });
 }
 
@@ -1190,6 +1271,15 @@ $("#joinIn").addEventListener("keydown", e => { if (e.key === "Enter") joinLobby
 $("#nameIn").addEventListener("keydown", e => { if (e.key === "Enter" && S.invite) joinLobby(); });
 $("#soloBtn").onclick = () => { S.me.name = $("#nameIn").value.trim() || S.me.name; if (S.me.name) ls.set("fk-name", S.me.name); playSolo(); };
 $("#leaveBtn").onclick = leaveLobby;
+$("#resetScores").onclick = () => {
+  if (!S.store || !isHost()) return;
+  const b = $("#resetScores");
+  if (b.dataset.sure !== "1"){ b.dataset.sure = "1"; b.textContent = "Tryck igen för att nollställa"; setTimeout(() => { b.dataset.sure = ""; b.textContent = "Nollställ poängen"; }, 3500); return; }
+  b.dataset.sure = ""; b.textContent = "Nollställ poängen";
+  const zero = {}; for (const id in (S.L.scores || {})) zero[id] = 0;
+  S.store.update({ scores:zero });
+  toast("Poängen är nollställda.");
+};
 $("#startGameBtn").onclick = () => S.store && S.store.update({ started:true });
 $("#backLobbyBtn").onclick = () => S.store && S.store.update({ started:false });
 $("#scanBtn").onclick = () => openScanner("card");
