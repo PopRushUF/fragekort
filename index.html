@@ -459,7 +459,7 @@ h1{ margin-top:0; }
 <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
 <script type="module">
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
-import { initializeFirestore, doc, getDoc, getDocFromServer, setDoc, updateDoc, onSnapshot, runTransaction, increment, serverTimestamp, FieldPath }
+import { initializeFirestore, doc, collection, query, where, getDoc, getDocFromServer, setDoc, updateDoc, onSnapshot, runTransaction, increment, serverTimestamp, FieldPath }
   from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 import { FIREBASE_CONFIG, APP_URL } from "./config.js";
 import { CATS, Q } from "./fragor.js";
@@ -467,7 +467,7 @@ window.__started = true;
 
 /* ================= Inställningar ================= */
 const TIME_MIN = 5, TIME_MAX = 60, TIME_DEFAULT = 20;  // tid att tänka (sekunder)
-const APP_VERSION = 10;                                 // höjs vid varje ny version, så gamla telefoner syns i lobbyn
+const APP_VERSION = 11;                                 // höjs vid varje ny version, så gamla telefoner syns i lobbyn
 const ANSWER_SECONDS = 5;
 const POINTS_RIGHT = 2;                                // poäng för rätt svar
 const POINTS_WRONG = -1;                               // poäng för fel svar
@@ -594,7 +594,7 @@ function writeError(e){
 }
 function makeRemoteLobby(code){
   const ref = doc(fs, "lobbies", code);
-  let queue = Promise.resolve(), unsub = null, pollT = 0, lastRev = 0, pending = false;
+  let queue = Promise.resolve(), unsub = null, pollT = 0, lastRev = 0, pending = false, skipUnsub = null;
   const revOf = d => d && d.rev && typeof d.rev.toMillis === "function" ? d.rev.toMillis() : 0;
   return {
     code, remote:true,
@@ -639,6 +639,25 @@ function makeRemoteLobby(code){
       queue = queue.then(() => updateDoc(ref, ...args)).catch(writeError);
       return queue;
     },
+    // Skip sparas i ett eget litet dokument per spelare, så att 20 spelare som skippar samtidigt
+    // inte köar på samma lobbydokument. Med gamla regler används lobbyn som förut.
+    async skip(cardId, rk){
+      try { await setDoc(doc(fs, "lobbies", code, "skips", rk + "~" + S.me.id), { card:cardId, rk, id:S.me.id }); }
+      catch(e){
+        if (e && e.code === "permission-denied") this.update({ skips:{ [rk]:{ [S.me.id]: true } } });
+      }
+    },
+    watchSkips(cardId){
+      if (skipUnsub){ skipUnsub(); skipUnsub = null; }
+      S.skipMap = {};
+      try {
+        skipUnsub = onSnapshot(query(collection(fs, "lobbies", code, "skips"), where("card", "==", cardId)), qs => {
+          const m = {};
+          qs.forEach(d => { const x = d.data(); (m[x.rk] = m[x.rk] || {})[x.id] = true; });
+          S.skipMap = m;
+        }, () => {});
+      } catch(e){}
+    },
     async claimBuzz(cardId, me){
       const bref = doc(fs, "lobbies", code, "buzz", cardId);
       return runTransaction(fs, async tx => {
@@ -651,6 +670,7 @@ function makeRemoteLobby(code){
     async leave(){
       if (unsub) unsub();
       clearInterval(pollT);
+      if (skipUnsub) skipUnsub();
       try { await queue; await updateDoc(ref, new FieldPath("players", S.me.id), null); } catch(e){}
     }
   };
@@ -664,6 +684,8 @@ function makeLocalLobby(){
     code:null, remote:false,
     listen(onData){ cb = onData; onData(structuredClone(data)); },
     update(patch){ data = deepMerge(data, patch); if (patch.settings) ls.set("fk-solo-settings", data.settings); cb && cb(structuredClone(data)); return Promise.resolve(); },
+    skip(cardId, rk){ this.update({ skips:{ [rk]:{ [S.me.id]: true } } }); },
+    watchSkips(){ S.skipMap = {}; },
     async claimBuzz(cardId, me){ return { won:true, winner:me }; },
     async leave(){ cb = null; }
   };
@@ -680,15 +702,23 @@ async function syncClock(code){
   if (!fs || syncing) return;
   syncing = true;
   const ref = doc(fs, "lobbies", code); let best = Infinity, offset = 0;
+  const cref = doc(fs, "lobbies", code, "clocks", S.me.id);
   try {
     for (let i = 0; i < 4 && best > 250; i++){
       try {
         const t0 = Date.now();
-        await updateDoc(ref, new FieldPath("players", S.me.id, "clock"), serverTimestamp());
+        let viaLobby = false;
+        // Eget klockdokument (kräver de nya reglerna). Går det inte används lobbyn som förut.
+        try { await setDoc(cref, { t:serverTimestamp() }); }
+        catch(e){ if (e && e.code === "permission-denied"){ viaLobby = true; await updateDoc(ref, new FieldPath("players", S.me.id, "clock"), serverTimestamp()); } else throw e; }
         const t1 = Date.now();
-        const snap = await readClock(ref);
-        const p = snap && snap.exists() && snap.data().players && snap.data().players[S.me.id];
-        const ts = p && p.clock && typeof p.clock.toMillis === "function" ? p.clock.toMillis() : null;
+        const snap = await readClock(viaLobby ? ref : cref);
+        let ts = null;
+        if (snap && snap.exists()){
+          const d = snap.data();
+          const v = viaLobby ? (d.players && d.players[S.me.id] && d.players[S.me.id].clock) : d.t;
+          ts = v && typeof v.toMillis === "function" ? v.toMillis() : null;
+        }
         if (ts != null && t1 - t0 < best){ best = t1 - t0; offset = ts - (t0 + t1) / 2; }
         else if (ts == null && !syncErr) syncErr = "no-time";
       } catch(e){ syncErr = e && e.code || "write"; await new Promise(r => setTimeout(r, 600)); }
@@ -700,11 +730,16 @@ async function syncClock(code){
     if (!S.clockSynced){ S.clockSynced = true; clockReady(); }
   }
   // "synced" visar om telefonen någon gång fått en bra mätning – inte bara den senaste.
-  try {
-    await updateDoc(ref, new FieldPath("players", S.me.id, "v"), APP_VERSION,
-                         new FieldPath("players", S.me.id, "synced"), !!S.clockSynced,
-                         new FieldPath("players", S.me.id, "syncErr"), S.clockSynced ? null : (syncErr || "okänt"));
-  } catch(e){}
+  // Skrivs bara när något ändrats, så att lobbyn inte uppdateras i onödan.
+  const status = [code, APP_VERSION, !!S.clockSynced, S.clockSynced ? "" : (syncErr || "okänt")].join("|");
+  if (status !== S.lastStatus){
+    try {
+      await updateDoc(ref, new FieldPath("players", S.me.id, "v"), APP_VERSION,
+                           new FieldPath("players", S.me.id, "synced"), !!S.clockSynced,
+                           new FieldPath("players", S.me.id, "syncErr"), S.clockSynced ? null : (syncErr || "okänt"));
+      S.lastStatus = status;
+    } catch(e){}
+  }
   if (!S.clockSynced) setTimeout(() => { if (S.store && S.store.code === code) syncClock(code); }, 8000);
 }
 // När telefonen väcks: hämta lobbyn på nytt och mät klockan igen.
@@ -716,7 +751,7 @@ function wake(){
 document.addEventListener("visibilitychange", () => { if (!document.hidden) wake(); });
 window.addEventListener("online", wake);
 window.addEventListener("pageshow", e => { if (e.persisted) wake(); });
-setInterval(() => { if (!document.hidden && S.store && S.store.remote) syncClock(S.store.code); }, 90000);
+setInterval(() => { if (!document.hidden && S.store && S.store.remote) syncClock(S.store.code); }, 300000);
 
 function genCode(){ const A = "ABCDEFGHJKLMNPQRSTUVWXYZ"; let c = ""; for (let i = 0; i < 4; i++) c += A[Math.random() * A.length | 0]; return c; }
 function needName(){
@@ -1054,7 +1089,10 @@ const startOf = c => anchor("s" + c.id, c.startedAt);
 const buzzOf = c => anchor("b" + roundKey(c) + c.buzz.id, c.buzz.at);
 function remaining(c){ return Math.max(0, c.seconds - elapsed(startOf(c))); }
 const roundKey = c => c.id + "_" + (c.round || 0);
-function roundSkips(L){ return (L.skips && L.skips[roundKey(L.card)]) || {}; }
+function roundSkips(L){
+  const rk = roundKey(L.card);
+  return { ...((L.skips && L.skips[rk]) || {}), ...((S.skipMap && S.skipMap[rk]) || {}) };
+}
 function wrongOf(c){ return c.wrong || {}; }
 function eligible(L){ const w = wrongOf(L.card); return activePlayers(L).filter(([id]) => !w[id]); }
 function phase(L){
@@ -1076,7 +1114,7 @@ function renderQuestion(){
     closeScanner();
     $("#qwrap").innerHTML = `
       <article class="qcard" id="qcard" style="--cc:${colOf(card.cat)}">
-        <div class="qmeta"><span>${cat.name}</span><span>Fråga ${card.qi + 1} av ${(Q[card.cat] || []).length}</span></div>
+        <div class="qmeta"><span>${cat.name}</span></div>
         <p class="qtext">${esc(text)}</p>
       </article>
       <p class="byline">Kortet drogs av ${esc(card.by)}</p>
@@ -1084,6 +1122,7 @@ function renderQuestion(){
     document.documentElement.style.setProperty("--catc", colOf(card.cat));
     $("#winQ").textContent = text;
     S.cardShown = card.id; S.phaseShown = null; S.stageKey = null; S.peek = null;
+    if (S.store.watchSkips) S.store.watchSkips(card.id);
   }
   show("question");
   renderStage();
@@ -1140,7 +1179,12 @@ function renderStage(){
           <button class="skipbtn" id="skipBtn" ${busy ? "disabled" : ""}>Skip</button>
         </div>`;
       $("#buzzBtn").onclick = pressBuzz;
-      $("#skipBtn").onclick = () => S.store.update({ skips:{ [roundKey(card)]:{ [S.me.id]: true } } });
+      $("#skipBtn").onclick = () => {
+        const rk = roundKey(card);
+        S.skipMap = S.skipMap || {}; S.skipMap[rk] = { ...(S.skipMap[rk] || {}), [S.me.id]: true };
+        S.stageKey = null; renderStage();
+        S.store.skip(card.id, rk);
+      };
     }
   } else if (ph === "answering" || ph === "checking"){
     const who = esc(card.buzz.name || "Någon");
