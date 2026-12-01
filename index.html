@@ -298,6 +298,17 @@ h1{ margin-top:0; }
 .scores b{ font-variant-numeric:tabular-nums; white-space:nowrap; }
 .scores li.lead .rk, .scores li.lead b{ color:#FFD84D; text-shadow:0 0 10px rgba(255,216,77,.7); }
 .scores .plus{ color:var(--ok); font-weight:800; text-shadow:0 0 10px var(--ok); animation:pop .5s cubic-bezier(.2,1.4,.4,1); }
+
+/* Poängmål och vinnare */
+.scores h4{ display:flex; justify-content:space-between; gap:10px; }
+.scores h4 span{ font-weight:400; font-size:.85rem; }
+.minus{ color:var(--bad); font-weight:700; text-shadow:0 0 8px rgba(255,59,59,.6); white-space:nowrap; }
+.crown{ display:flex; justify-content:center; margin:26px 0 18px; }
+.crown svg{ width:120px; height:80px; fill:none; stroke:#FFD84D; stroke-width:4; stroke-linejoin:round; stroke-linecap:round;
+  filter:drop-shadow(0 0 6px #FFD84D) drop-shadow(0 0 18px rgba(255,216,77,.6)); animation:pop .7s cubic-bezier(.2,1.4,.4,1); }
+.crown circle{ fill:#FFD84D; }
+.fsmall{ text-align:center; color:var(--muted); margin:0 0 4px; }
+#v-final h1{ margin-bottom:12px; }
 </style>
 </head>
 <body>
@@ -339,6 +350,14 @@ h1{ margin-top:0; }
     </div>
     <p class="hostnote" id="timeNote"></p>
   </section>
+  <section class="panel">
+    <h3>Spela till</h3>
+    <div class="range">
+      <input type="range" id="goalRange" min="20" max="100" step="5" aria-label="Poäng man spelar till">
+      <output id="goalOut" for="goalRange">30 p</output>
+    </div>
+    <p class="hostnote" id="goalNote"></p>
+  </section>
   <div class="actions stack">
     <button class="btn primary" id="startGameBtn">Starta spelet</button>
     <p class="note" id="waitNote" style="display:none">Väntar på att värden startar spelet…</p>
@@ -359,6 +378,20 @@ h1{ margin-top:0; }
   </div>
   <p class="note" id="hostDraws" style="display:none">Värden drar korten. Frågan dyker upp här av sig själv.</p>
   <div id="playScores" style="margin-top:22px"></div>
+</main>
+
+<!-- VINNARE -->
+<main class="view wrap" id="v-final">
+  <div class="top"><span class="brand" id="fLobby"></span><button class="back" id="finalLeave">Lämna</button></div>
+  <div class="crown" aria-hidden="true">
+    <svg viewBox="0 0 120 80"><path d="M10 68 L18 20 L42 44 L60 10 L78 44 L102 20 L110 68 Z"/><path d="M14 74 H106"/><circle cx="18" cy="18" r="5"/><circle cx="60" cy="8" r="5"/><circle cx="102" cy="18" r="5"/></svg>
+  </div>
+  <p class="fsmall" id="fTop"></p>
+  <h1 id="fName"></h1>
+  <p class="lede" id="fSub"></p>
+  <div id="fScores"></div>
+  <div class="stack" style="margin-top:8px"><button class="btn primary" id="againBtn">Spela igen</button></div>
+  <p class="note" id="fWait">Väntar på att värden startar en ny omgång…</p>
 </main>
 
 <!-- QUESTION -->
@@ -434,9 +467,13 @@ window.__started = true;
 
 /* ================= Inställningar ================= */
 const TIME_MIN = 5, TIME_MAX = 60, TIME_DEFAULT = 20;  // tid att tänka (sekunder)
-const APP_VERSION = 9;                                 // höjs vid varje ny version, så gamla telefoner syns i lobbyn
+const APP_VERSION = 10;                                 // höjs vid varje ny version, så gamla telefoner syns i lobbyn
 const ANSWER_SECONDS = 5;
-const POINTS_RIGHT = 1;                                // poäng för rätt svar                              // tid att svara efter att man tryckt först
+const POINTS_RIGHT = 2;                                // poäng för rätt svar
+const POINTS_WRONG = -1;                               // poäng för fel svar
+const GOAL_MIN = 20, GOAL_MAX = 100, GOAL_DEFAULT = 30; // poängen man spelar till
+const clampG = n => Math.max(GOAL_MIN, Math.min(GOAL_MAX, Math.round((+n || GOAL_DEFAULT) / 5) * 5));
+const goalOf = L => clampG(L && L.settings && L.settings.goal);
 const CAT_KEYS = Object.keys(CATS);
 // Neonfärger som matchar de tryckta korten (används i stället för färgerna i fragor.js).
 const NEON = { ALL:"#4D7CFF", GEO:"#5CF04A", HIS:"#FF3B3B", FILM:"#FFB23E", MUS:"#C34DFF", SPO:"#FF7A1F" };
@@ -474,7 +511,7 @@ function deepMerge(a, b){
   for (const k in b){ const v = b[k]; out[k] = isObj(v) && isObj(out[k]) ? deepMerge(out[k], v) : v; }
   return out;
 }
-const WHOLE = new Set(["buzz", "result", "lastWrong"]);
+const WHOLE = new Set(["buzz", "result", "lastWrong", "winner"]);
 // Gör om {card:{buzz:x}} till fältvägar så Firestore slår ihop i stället för att skriva över.
 function toFieldArgs(obj, prefix = [], out = []){
   for (const k in obj){
@@ -548,7 +585,7 @@ function needAct(){
 
 /* ================= Lobby-lagring ================= */
 function freshLobby(code){
-  return { code, activation:S.act, hostId:S.me.id, createdAt:Date.now(), settings:{ cats:[...CAT_KEYS], seconds:TIME_DEFAULT },
+  return { code, activation:S.act, hostId:S.me.id, createdAt:Date.now(), settings:{ cats:[...CAT_KEYS], seconds:TIME_DEFAULT, goal:GOAL_DEFAULT }, winner:null,
            started:false, card:null, skips:{}, used:[], players:{}, scores:{} };
 }
 function writeError(e){
@@ -826,6 +863,7 @@ function onLobby(L){
   // Efter första uppdateringen räknas allt nytt som "live" (se anchor).
   if (!S.liveReady) setTimeout(() => { S.liveReady = true; }, 0);
   checkLag(L);
+  if (L.winner){ pendingCard = null; S.cardShown = null; closeScanner(); renderFinal(); show("final"); return; }
   if (pendingCard){ const c = pendingCard; pendingCard = null; setCard(c); return; }
   if (L.card){
     if (S.cardShown !== L.card.id || S.view !== "question") renderQuestion(); else renderStage();
@@ -877,10 +915,13 @@ function renderLobby(){
   if (!S.dragging){ const t = clampT(L.settings.seconds); $("#timeRange").value = t; $("#timeOut").textContent = t + " s"; }
   $("#timeRange").disabled = !host;
   $("#timeNote").textContent = host ? "Välj mellan 5 och 60 sekunder." : "Bara värden kan ändra tiden.";
+  if (!S.draggingG){ const g = goalOf(L); $("#goalRange").value = g; $("#goalOut").textContent = g + " p"; }
+  $("#goalRange").disabled = !host;
+  $("#goalNote").textContent = `Rätt svar ger ${POINTS_RIGHT} poäng och fel svar drar av ${-POINTS_WRONG}. Först till ${goalOf(L)} poäng vinner.` + (host ? "" : " Bara värden kan ändra målet.");
   buildSettingsOnce();
-  const anyPts = Object.values(L.scores || {}).some(v => v > 0);
+  const anyPts = Object.values(L.scores || {}).some(v => v !== 0);
   $("#scorePanel").style.display = anyPts ? "" : "none";
-  $("#lobbyScores").innerHTML = anyPts ? scoreboard(L, null).replace('<h4>Ställning</h4>', '') : "";
+  $("#lobbyScores").innerHTML = anyPts ? scoreboard(L, null).replace(/<h4>.*?<\/h4>/, '') : "";
   $("#resetScores").style.display = host ? "" : "none";
   $("#startGameBtn").style.display = host ? "" : "none";
   $("#waitNote").style.display = host ? "none" : "";
@@ -895,6 +936,13 @@ function buildSettingsOnce(){
     const t = clampT(r.value);
     if (S.L && isHost() && t !== S.L.settings.seconds) S.store.update({ settings:{ seconds:t } });
   });
+  const g = $("#goalRange");
+  g.addEventListener("input", () => { S.draggingG = true; $("#goalOut").textContent = clampG(g.value) + " p"; });
+  g.addEventListener("change", () => {
+    S.draggingG = false;
+    const v = clampG(g.value);
+    if (S.L && isHost() && v !== goalOf(S.L)) S.store.update({ settings:{ goal:v } });
+  });
 }
 
 // Poängställning: alla som är med i lobbyn, flest poäng först.
@@ -906,10 +954,24 @@ function standings(L){
 function scoreboard(L, plusId){
   const rows = standings(L); if (!rows.length) return "";
   let rank = 0, last = null;
-  return `<div class="scores"><h4>Ställning</h4><ol>${rows.map((r, i) => {
+  return `<div class="scores"><h4>Ställning <span>först till ${goalOf(L)} p</span></h4><ol>${rows.map((r, i) => {
     if (r.pts !== last){ rank = i + 1; last = r.pts; }
     return `<li class="${r.id === S.me.id ? "me" : ""} ${rank === 1 && r.pts > 0 ? "lead" : ""}"><span class="rk">${rank}</span><span class="nm">${esc(r.name)}${r.id === S.me.id ? " (du)" : ""}</span>${r.id === plusId ? `<span class="plus">+${POINTS_RIGHT}</span>` : ""}<b>${r.pts} p</b></li>`;
   }).join("")}</ol></div>`;
+}
+
+function renderFinal(){
+  const L = S.L, w = L.winner, me = w.id === S.me.id;
+  $("#fLobby").textContent = S.store.remote ? `Lobby ${L.code}` : "Frågekort";
+  $("#fTop").textContent = me ? "Grattis!" : "Vi har en vinnare";
+  $("#fName").textContent = me ? "Du vann!" : `${w.name || "Någon"} vann!`;
+  const [, ans] = L.card ? qOf(L.card) : ["", ""];
+  $("#fSub").textContent = `Först till ${goalOf(L)} poäng.` + (ans ? ` Sista rätta svaret: ${ans}.` : "");
+  $("#fScores").innerHTML = scoreboard(L, null);
+  const host = isHost();
+  $("#againBtn").style.display = host ? "" : "none";
+  $("#fWait").style.display = host ? "none" : "";
+  if (S.finalShown !== w.at){ S.finalShown = w.at; vib(me ? [80, 60, 80, 60, 240] : 120); }
 }
 
 function renderPlay(){
@@ -931,6 +993,7 @@ let pendingCard = null;
 // Slumpar en fråga i kategorin som lobbyn inte haft. När alla är använda börjar kategorin om.
 function setCard(cat){
   const L = S.L; if (!L) return false;
+  if (L.winner){ toast("Spelet är slut. Värden kan starta en ny omgång."); return false; }
   if (!isHost()){ toast("Det är värden som drar korten."); return false; }
   if (!CATS[cat]){ toast("Kortet hör inte till leken."); return false; }
   const list = Q[cat] || [];
@@ -1065,9 +1128,9 @@ function renderStage(){
   } else if (ph === "buzz"){
     if (prev !== "buzz") vib([80, 60, 80]);
     const sk = roundSkips(L), n = eligible(L).length, ns = Object.keys(sk).length;
-    const wrongNote = lw ? `<p class="note" style="margin:0 0 4px">${lw.id === S.me.id ? "Du" : esc(lw.name)} svarade fel. ${lw.id === S.me.id ? "De andra får försöka." : "Ny chans!"}</p>` : "";
+    const wrongNote = lw ? `<p class="note" style="margin:0 0 4px">${lw.id === S.me.id ? "Du" : esc(lw.name)} svarade fel <span class="minus">(−${-POINTS_WRONG} p)</span>. ${lw.id === S.me.id ? "De andra får försöka." : "Ny chans!"}</p>` : "";
     if (wrongOf(card)[S.me.id]){
-      stage.innerHTML = `<div class="waitbox"><strong>Du svarade fel</strong><span>De andra får ett nytt försök…</span></div>`;
+      stage.innerHTML = `<div class="waitbox"><strong>Du svarade fel</strong><span><span class="minus">−${-POINTS_WRONG} p</span>. De andra får ett nytt försök…</span></div>`;
     } else if (sk[S.me.id]){
       stage.innerHTML = `${wrongNote}<div class="waitbox"><strong>Du skippade</strong><span>${ns} av ${n} har skippat. Väntar på de andra…</span></div>`;
     } else {
@@ -1128,11 +1191,15 @@ function renderStage(){
 function judge(correct){
   const c = S.L.card, me = { id:S.me.id, name:S.me.name || "Någon" };
   S.peek = null;
+  const had = (S.L.scores || {})[S.me.id] || 0;
   if (correct){
-    const pts = ((S.L.scores || {})[S.me.id] || 0) + POINTS_RIGHT;
-    S.store.update({ card:{ revealed:true, result:{ ...me, correct:true } }, scores:{ [S.me.id]: pts } });
+    const pts = had + POINTS_RIGHT;
+    const patch = { card:{ revealed:true, result:{ ...me, correct:true } }, scores:{ [S.me.id]: pts } };
+    if (pts >= goalOf(S.L) && !S.L.winner) patch.winner = { ...me, pts, at:now() };
+    S.store.update(patch);
   }
-  else S.store.update({ card:{ buzz:null, round:(c.round || 0) + 1, wrong:{ [S.me.id]: true }, lastWrong:me } });
+  else S.store.update({ card:{ buzz:null, round:(c.round || 0) + 1, wrong:{ [S.me.id]: true }, lastWrong:me },
+                        scores:{ [S.me.id]: had + POINTS_WRONG } });
 }
 
 async function pressBuzz(){
@@ -1271,13 +1338,20 @@ $("#joinIn").addEventListener("keydown", e => { if (e.key === "Enter") joinLobby
 $("#nameIn").addEventListener("keydown", e => { if (e.key === "Enter" && S.invite) joinLobby(); });
 $("#soloBtn").onclick = () => { S.me.name = $("#nameIn").value.trim() || S.me.name; if (S.me.name) ls.set("fk-name", S.me.name); playSolo(); };
 $("#leaveBtn").onclick = leaveLobby;
+$("#finalLeave").onclick = leaveLobby;
+$("#againBtn").onclick = () => {
+  if (!S.store || !isHost()) return;
+  const zero = {}; for (const [id] of activePlayers(S.L)) zero[id] = 0;
+  for (const id in (S.L.scores || {})) zero[id] = 0;
+  S.store.update({ scores:zero, winner:null, card:null, started:false });
+};
 $("#resetScores").onclick = () => {
   if (!S.store || !isHost()) return;
   const b = $("#resetScores");
   if (b.dataset.sure !== "1"){ b.dataset.sure = "1"; b.textContent = "Tryck igen för att nollställa"; setTimeout(() => { b.dataset.sure = ""; b.textContent = "Nollställ poängen"; }, 3500); return; }
   b.dataset.sure = ""; b.textContent = "Nollställ poängen";
   const zero = {}; for (const id in (S.L.scores || {})) zero[id] = 0;
-  S.store.update({ scores:zero });
+  S.store.update({ scores:zero, winner:null });
   toast("Poängen är nollställda.");
 };
 $("#startGameBtn").onclick = () => S.store && S.store.update({ started:true });
